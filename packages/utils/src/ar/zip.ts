@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import * as path from "node:path";
 import type * as Zlib from "node:zlib";
 
@@ -28,6 +29,7 @@ import {
 	normalizeArchiveLookupPath,
 } from "./paths";
 import { type ByteSource } from "./source";
+import { concatBytes } from "./tar";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
@@ -52,6 +54,13 @@ const FILE_TYPE_MASK = 0o170000;
 const DIRECTORY_TYPE = 0o040000;
 const REGULAR_TYPE = 0o100000;
 const SYMLINK_TYPE = 0o120000;
+const NTFS_EXTRA = 0x000a;
+const TIMESTAMP_EXTRA = 0x5455;
+/** Atime and mtime, then optionally a 16-bit uid and gid; written by Finder and ditto. */
+const UNIX_TIMES_EXTRA = 0x5855;
+const UNICODE_COMMENT_EXTRA = 0x6375;
+const UNIX_OWNER_16_EXTRA = 0x7855;
+const UNIX_OWNER_EXTRA = 0x7875;
 const WINDOWS_EPOCH_FILETIME_MS = 11_644_473_600_000n;
 const SUPPORTED_METHODS: Readonly<Partial<Record<number, true>>> = {
 	0: true,
@@ -308,7 +317,7 @@ function parseExtra(extra: Uint8Array, rawName: Uint8Array): ParsedExtra {
 					// A bad optional Unicode path falls back to the header name.
 				}
 			}
-		} else if (id === 0x5455) {
+		} else if (id === TIMESTAMP_EXTRA) {
 			if (data.byteLength < 1)
 				throw new ArchiveError("Invalid ZIP archive: extended timestamp extra field is too small");
 			if ((data[0]! & 1) !== 0) {
@@ -316,7 +325,7 @@ function parseExtra(extra: Uint8Array, rawName: Uint8Array): ParsedExtra {
 					throw new ArchiveError("Invalid ZIP archive: extended timestamp extra field is too small");
 				result.mtimeMs = (readUInt32LE(data, 1) | 0) * 1000;
 			}
-		} else if (id === 0x000a && result.mtimeMs === undefined) {
+		} else if (id === NTFS_EXTRA && result.mtimeMs === undefined) {
 			result.mtimeMs = parseNtfsMtime(data);
 		}
 		offset = dataEnd;
@@ -675,16 +684,81 @@ export function writeZipLocalOffset(directory: Uint8Array, record: ZipRecord, lo
 	else writeUInt32LE(directory, record.offsetField, localOffset);
 }
 
+/** The complete fields of `extra` as `[id, start, end)`, header included; stops at the first malformed one. */
+function* extraFields(extra: Uint8Array): Generator<[id: number, start: number, end: number]> {
+	for (let start = 0; start + 4 <= extra.byteLength;) {
+		const end = start + 4 + readUInt16LE(extra, start + 2);
+		if (end > extra.byteLength) return;
+		yield [readUInt16LE(extra, start), start, end];
+		start = end;
+	}
+}
+
+/**
+ * What a rewritten member keeps of its `extra` fields: its owner, and its times moved to `mtime`. Every other
+ * field is dropped, as it may describe the old content, sizes, offsets or name (ZIP64, AES, signatures,
+ * Unicode path, alignment padding).
+ */
+function renewExtra(extra: Uint8Array, mtime: Date): Uint8Array {
+	const seconds = Math.floor(mtime.getTime() / 1000);
+	const fields: Uint8Array[] = [];
+	let length = 0;
+	let timestamped = false;
+	for (const [id, start, end] of extraFields(extra)) {
+		let field: Uint8Array;
+		if (id === UNIX_OWNER_EXTRA || id === UNIX_OWNER_16_EXTRA) {
+			field = extra.subarray(start, end);
+		} else if (id === UNIX_TIMES_EXTRA && end - start >= 12) {
+			field = new Uint8Array(extra.subarray(start, end));
+			writeUInt32LE(field, 4, seconds);
+			writeUInt32LE(field, 8, seconds);
+		} else if ((id === TIMESTAMP_EXTRA || id === NTFS_EXTRA) && !timestamped) {
+			timestamped = true;
+			field = new Uint8Array(9);
+			writeUInt16LE(field, 0, TIMESTAMP_EXTRA);
+			writeUInt16LE(field, 2, 5);
+			field[4] = 1;
+			writeUInt32LE(field, 5, seconds);
+		} else {
+			continue;
+		}
+		// A timestamp can be longer than the field it replaces.
+		if (length + field.byteLength > U16_MAX) break;
+		fields.push(field);
+		length += field.byteLength;
+	}
+	return concatBytes(fields);
+}
+
+/** The comment of a central record as UTF-8, or empty when that no longer fits. */
+function utf8Comment(central: Uint8Array): Uint8Array {
+	const extraStart = 46 + readUInt16LE(central, 28);
+	const commentStart = extraStart + readUInt16LE(central, 30);
+	const comment = central.subarray(commentStart);
+	if (comment.byteLength === 0 || (readUInt16LE(central, 8) & UTF8_FLAG) !== 0) return comment;
+	const extra = central.subarray(extraStart, commentStart);
+	for (const [id, start, end] of extraFields(extra)) {
+		if (id !== UNICODE_COMMENT_EXTRA || end - start < 9 || extra[start + 4] !== 1) continue;
+		const text = extra.subarray(start + 9, end);
+		if (readUInt32LE(extra, start + 5) === crc32(comment) && isUtf8(text)) return text;
+	}
+	// macOS zip and Python store UTF-8 comments without setting the flag.
+	if (isUtf8(comment)) return comment;
+	const encoded = TEXT_ENCODER.encode(LEGACY_NAME_DECODER.decode(comment));
+	return encoded.byteLength > MAX_COMMENT_LENGTH ? new Uint8Array(0) : encoded;
+}
+
 /**
  * Encode one member as {@link encodeZip} does, dated `mtime`, as separate local and central records; the
- * central one points at `localOffset`. `replacedCentral` is the central record whose attributes it keeps.
+ * central one points at `localOffset`. `replaced` holds the central record whose attributes, comment and owner
+ * it keeps, and the archive bytes from that member's local header on.
  */
 export async function encodeZipMember(
 	memberPath: string,
 	data: Uint8Array,
 	mtime: Date,
 	localOffset: number,
-	replacedCentral?: Uint8Array,
+	replaced?: { central: Uint8Array; local: Uint8Array },
 ): Promise<{ local: Uint8Array; central: Uint8Array }> {
 	const encoded = await encodeZip([[memberPath, data]]);
 	const centralStart = encoded.byteLength - EOCD_LENGTH - 46 - readUInt16LE(encoded, 26);
@@ -696,13 +770,34 @@ export async function encodeZipMember(
 	writeUInt16LE(local, 12, date);
 	writeUInt16LE(central, 12, time);
 	writeUInt16LE(central, 14, date);
-	if (replacedCentral) {
-		// The host system that made the record decides how its attributes are read.
-		central.set(replacedCentral.subarray(4, 6), 4);
-		central.set(replacedCentral.subarray(38, 42), 38);
-	}
 	writeUInt32LE(central, 42, localOffset);
-	return { local, central };
+	if (!replaced) return { local, central };
+
+	// The host system that made the record decides how its attributes are read.
+	central.set(replaced.central.subarray(4, 6), 4);
+	central.set(replaced.central.subarray(38, 42), 38);
+	const oldCentralExtra = 46 + readUInt16LE(replaced.central, 28);
+	const centralExtra = renewExtra(
+		replaced.central.subarray(oldCentralExtra, oldCentralExtra + readUInt16LE(replaced.central, 30)),
+		mtime,
+	);
+	const oldLocalExtra = 30 + readUInt16LE(replaced.local, 26);
+	const localExtra = renewExtra(
+		replaced.local.subarray(oldLocalExtra, oldLocalExtra + readUInt16LE(replaced.local, 28)),
+		mtime,
+	);
+	const comment = utf8Comment(replaced.central);
+	writeUInt16LE(local, 28, localExtra.byteLength);
+	writeUInt16LE(central, 30, centralExtra.byteLength);
+	writeUInt16LE(central, 32, comment.byteLength);
+	const dataStart = 30 + readUInt16LE(local, 26);
+	return {
+		local:
+			localExtra.byteLength === 0
+				? local
+				: concatBytes([local.subarray(0, dataStart), localExtra, local.subarray(dataStart)]),
+		central: concatBytes([central, centralExtra, comment]),
+	};
 }
 
 /** The records closing a ZIP: end of central directory, preceded by its ZIP64 form when the count needs it. */

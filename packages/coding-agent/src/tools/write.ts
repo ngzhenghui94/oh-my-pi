@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -15,6 +16,7 @@ import {
 	isEnoent,
 	isProbablyBinaryHeader,
 	isRecord,
+	logger,
 	prompt,
 	untilAborted,
 	withFileLock,
@@ -346,6 +348,83 @@ async function statIfExists(absolutePath: string) {
 	}
 }
 
+interface UnpackedArchiveMember {
+	/** Where the member lives, under `<archive>.unpacked`. */
+	filePath: string;
+	content: Uint8Array;
+	mode: number;
+	exists: boolean;
+}
+
+/** Locate a member stored beside the archive at `archivePath` (a real path), refusing to go through a symlink. */
+async function resolveUnpackedMember(
+	archivePath: string,
+	memberPath: string,
+	content: Uint8Array,
+	executable: boolean,
+): Promise<UnpackedArchiveMember> {
+	const root = `${archivePath}.unpacked`;
+	const filePath = path.join(root, memberPath);
+	let stat: Stats | undefined;
+	let current = root;
+	// Links inside an asar are header nodes, so no member's own path crosses one on disk.
+	for (const part of ["", ...memberPath.split("/")]) {
+		current = path.join(current, part);
+		stat = await fs.lstat(current).catch(error => {
+			if (!isEnoent(error)) throw error;
+			return undefined;
+		});
+		if (!stat) break;
+		if (stat.isSymbolicLink()) throw new ToolError(`Cannot write '${filePath}': '${current}' is a symlink`);
+	}
+	if (stat && !stat.isFile()) throw new ToolError(`Cannot write '${filePath}': it is not a regular file`);
+	const mode = stat ? stat.mode & 0o7777 : executable ? 0o755 : 0o644;
+	return { filePath, content, mode, exists: stat !== undefined };
+}
+
+/** Replace the file of an unpacked member, then run `publishArchive`; the old file is put back if that fails. */
+async function publishUnpackedMember(
+	{ filePath, content, mode, exists }: UnpackedArchiveMember,
+	publishArchive: () => Promise<void>,
+): Promise<void> {
+	const unique = `${process.pid}-${Bun.randomUUIDv7()}`;
+	const tmpPath = `${filePath}.tmp-${unique}`;
+	const backupPath = `${filePath}.bak-${unique}`;
+	await fs.mkdir(path.dirname(filePath), { recursive: true });
+	let undo: (() => Promise<void>) | undefined;
+	try {
+		await fs.writeFile(tmpPath, content, { mode: mode & 0o600, flag: "wx" });
+		await fs.chmod(tmpPath, mode);
+		// A copy, not a rename: programs run this file from here, so it must never be missing.
+		if (exists) {
+			await fs.writeFile(backupPath, await Bun.file(filePath).bytes(), { mode: mode & 0o600, flag: "wx" });
+			await fs.chmod(backupPath, mode);
+		}
+		await fs.rename(tmpPath, filePath);
+		undo = () => (exists ? fs.rename(backupPath, filePath) : fs.rm(filePath, { force: true }));
+		await publishArchive();
+	} catch (error) {
+		await fs.rm(tmpPath, { force: true }).catch(() => {});
+		if (!undo) await fs.rm(backupPath, { force: true }).catch(() => {});
+		try {
+			await undo?.();
+		} catch (undoError) {
+			const left = exists ? `; its previous content is in '${backupPath}'` : "";
+			throw new ToolError(
+				`${errorMessage(error)}. Could not restore '${filePath}': ${errorMessage(undoError)}${left}`,
+			);
+		}
+		throw error;
+	}
+	if (!exists) return;
+	await fs.rm(backupPath, { force: true }).catch(error => {
+		logger.warn("Failed to remove the backup of an unpacked archive member", {
+			backupPath,
+			error: errorMessage(error),
+		});
+	});
+}
+
 function normalizeArchiveWriteSubPath(rawPath: string): string {
 	const normalized = rawPath.replace(/\\/g, "/");
 	if (normalized.endsWith("/")) throw new ToolError("Archive write path must target a file, not a directory");
@@ -561,17 +640,35 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 
 				// Publish atomically under the lock; a unique temp path avoids stale leftovers.
 				const tmpPath = `${finalPath}.tmp-${process.pid}-${Bun.randomUUIDv7()}`;
+				const publishArchive = async () => {
+					signal?.throwIfAborted();
+					await fs.rename(tmpPath, finalPath);
+				};
 				try {
+					let unpacked: UnpackedArchiveMember | undefined;
 					if (current) {
-						const updated = await updateArchive(format, current.bytes, archiveSubPath, content);
+						// The cast keeps the callback's assignment visible to the type checker.
+						let outside = undefined as { content: Uint8Array; executable: boolean } | undefined;
+						const updated = await updateArchive(format, current.bytes, archiveSubPath, content, {
+							onUnpackedMember: (memberContent, executable) => {
+								outside = { content: memberContent, executable };
+							},
+						});
+						if (outside) {
+							unpacked = await resolveUnpackedMember(
+								finalPath,
+								archiveSubPath,
+								outside.content,
+								outside.executable,
+							);
+						}
 						// Created owner-only: the copy must never be readable by more users than the archive is.
 						await fs.writeFile(tmpPath, updated, { mode: current.mode & 0o600, flag: "wx" });
 						await fs.chmod(tmpPath, current.mode & 0o7777);
 					} else {
 						await writeArchive(tmpPath, format, [[archiveSubPath, content]]);
 					}
-					signal?.throwIfAborted();
-					await fs.rename(tmpPath, finalPath);
+					await (unpacked ? publishUnpackedMember(unpacked, publishArchive) : publishArchive());
 				} catch (error) {
 					await fs.rm(tmpPath, { force: true }).catch(() => {});
 					throw new ToolError(errorMessage(error));

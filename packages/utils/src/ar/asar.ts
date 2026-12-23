@@ -24,6 +24,7 @@ const SHA256_HEX = /^[0-9a-f]{64}$/i;
 interface AsarIntegrity {
 	algorithm: "SHA256";
 	hash: string;
+	blockSize: number;
 }
 
 interface AsarWorkItem {
@@ -54,6 +55,8 @@ export interface AsarIndex {
 	/** Where the payload area begins; node offsets are relative to it. */
 	dataOffset: number;
 	packed: AsarPackedFile[];
+	/** Block size of an integrity record in the archive; undefined when no file has one. */
+	integrityBlockSize?: number;
 }
 
 interface AsarDirectoryNode {
@@ -101,13 +104,27 @@ function parseIntegrity(value: unknown, entryPath: string, size: number): AsarIn
 			throw invalidAsar(`file '${label}' has an invalid integrity block hash`);
 		}
 	}
-	return { algorithm: "SHA256", hash: value.hash.toLowerCase() };
+	return { algorithm: "SHA256", hash: value.hash.toLowerCase(), blockSize: value.blockSize };
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+}
+
+/** The integrity record of a file holding `bytes`; empty content still has one block. */
+export function encodeAsarIntegrity(bytes: Uint8Array, blockSize: number): AsarIntegrity & { blocks: string[] } {
+	const blocks: string[] = [];
+	let start = 0;
+	do {
+		blocks.push(sha256Hex(bytes.subarray(start, start + blockSize)));
+		start += blockSize;
+	} while (start < bytes.byteLength);
+	return { algorithm: "SHA256", hash: sha256Hex(bytes), blockSize, blocks };
 }
 
 function verifyIntegrity(bytes: Uint8Array, integrity: AsarIntegrity | undefined, memberPath: string): void {
 	if (!integrity) return;
-	const actual = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
-	if (actual !== integrity.hash) {
+	if (sha256Hex(bytes) !== integrity.hash) {
 		throw new ArchiveError(
 			`ASAR member '${formatArchivePathForError(memberPath)}' failed SHA256 integrity verification`,
 		);
@@ -251,6 +268,7 @@ export async function readAsarIndex(source: ByteSource, options: FormatReadOptio
 	const entries: ArchiveIndexEntry[] = [];
 	const packed: AsarPackedFile[] = [];
 	const work: AsarWorkItem[] = [];
+	let integrityBlockSize: number | undefined;
 	let scheduled = 0;
 	const scheduleChildren = (files: Record<string, unknown>, parentPath: string, parentPathBytes: number): void => {
 		for (const name in files) {
@@ -333,6 +351,7 @@ export async function readAsarIndex(source: ByteSource, options: FormatReadOptio
 				? ASAR_FILE_MODE | (current.node.executable ? 0o755 : 0o644)
 				: undefined;
 		const integrity = parseIntegrity(current.node.integrity, entryPath, size);
+		integrityBlockSize ??= integrity?.blockSize;
 
 		if (current.node.unpacked === true) {
 			const filePath = options.archivePath
@@ -374,7 +393,7 @@ export async function readAsarIndex(source: ByteSource, options: FormatReadOptio
 			},
 		});
 	}
-	return { entries, header, files: header.files, dataOffset, packed };
+	return { entries, header, files: header.files, dataOffset, packed, integrityBlockSize };
 }
 
 /** Read an Electron ASAR index while keeping packed and unpacked member payloads lazy. */

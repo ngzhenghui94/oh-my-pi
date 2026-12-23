@@ -5,6 +5,7 @@
 ### Added
 
 - Added `updateArchive` to replace or add one member of a zip, tar or asar archive while leaving every other member as it was ([#23869](https://github.com/can1357/oh-my-pi/pull/23869) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
+- `updateArchive` takes `onUnpackedMember`, which receives the content of an asar member stored outside the archive; without it such a write is refused ([#PENDING](https://github.com/can1357/oh-my-pi/pull/PENDING) by [@ngzhenghui94](https://github.com/ngzhenghui94)).
 
 ## [19.8.12] - 2026-12-23
 

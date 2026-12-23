@@ -1,5 +1,5 @@
 import { isRecord } from "../type-guards";
-import { type AsarPackedFile, frameAsar, readAsarIndex } from "./asar";
+import { type AsarPackedFile, encodeAsarIntegrity, frameAsar, readAsarIndex } from "./asar";
 import { readUInt32LE } from "./bytes";
 import { gzipCompress, gzipDecompressStream } from "./codecs/gzip";
 import { zstdCompress, zstdDecompressStream } from "./codecs/zstd";
@@ -30,6 +30,16 @@ import {
 } from "./zip";
 
 const TAR_BLOCK_SIZE = 512;
+/** Header bytes per integrity block: 64 hex digits, two quotes and a comma. */
+const ASAR_BLOCK_HASH_SIZE = 67;
+
+export interface UpdateArchiveOptions extends OpenArchiveOptions {
+	/**
+	 * Receives the content of a member kept outside the archive, at `<archive>.unpacked/<member path>` (ASAR
+	 * only). The caller stores it there; without this callback such a write is refused.
+	 */
+	onUnpackedMember?: (content: Uint8Array, executable: boolean) => void;
+}
 
 /** Replace a byte range with `content`; an empty range only inserts. */
 interface ByteEdit extends ByteRange {
@@ -202,7 +212,12 @@ async function updateZip(
 		payload,
 		new Date(),
 		insertedAt - info.archiveOffset,
-		last?.isRegularFile ? directory.subarray(last.centralStart, last.centralEnd) : undefined,
+		last?.isRegularFile
+			? {
+					central: directory.subarray(last.centralStart, last.centralEnd),
+					local: archive.subarray(last.localOffset),
+				}
+			: undefined,
 	);
 	if (edits[0]) edits[0] = { ...edits[0], content: member.local };
 	else edits.push({ start: dataEnd, end: dataEnd, content: member.local });
@@ -244,40 +259,68 @@ async function updateAsar(
 	memberPath: string,
 	payload: Uint8Array,
 	limits: ArchiveLimits,
+	onUnpackedMember: UpdateArchiveOptions["onUnpackedMember"],
 ): Promise<Uint8Array> {
 	const index = await readAsarIndex(memoryByteSource(archive), { limits });
 	assertMemberWritable(index.entries, memberPath, limits);
-	const data = archive.subarray(index.dataOffset);
-	const kept: AsarPackedFile[] = [];
-	const replaced: AsarPackedFile[] = [];
-	for (const file of index.packed) (file.path === memberPath ? replaced : kept).push(file);
-	kept.sort((left, right) => left.start - right.start);
-
-	const edits: ByteEdit[] = planCuts(kept, replaced);
-	const insertedAt = edits[0]?.start ?? data.byteLength;
-	edits[0] = { start: insertedAt, end: edits[0]?.end ?? insertedAt, content: payload };
-	relocate(kept, edits, (file, start) => {
-		file.node.offset = String(start);
-	});
-
 	const names = memberPath.split("/");
 	const name = names.pop()!;
 	let files = index.files;
+	let unpacked = false;
 	for (const part of names) {
 		if (!Object.hasOwn(files, part)) setAsarNode(files, part, { files: {} });
 		const parent = files[part];
 		if (!isRecord(parent) || !isRecord(parent.files)) {
 			throw new ArchiveError(`Invalid ASAR archive: '${formatArchivePathForError(part)}' is not a directory`);
 		}
+		unpacked ||= parent.unpacked === true;
 		files = parent.files;
 	}
+	const node: Record<string, unknown> = { size: payload.byteLength };
+	let blockSize = index.integrityBlockSize;
 	const previous = Object.hasOwn(files, name) ? files[name] : undefined;
-	const node: Record<string, unknown> = { size: payload.byteLength, offset: String(insertedAt) };
-	if (isRecord(previous) && !("link" in previous) && previous.executable === true) node.executable = true;
+	if (isRecord(previous)) {
+		unpacked = previous.unpacked === true;
+		if (!("link" in previous)) {
+			if (previous.executable === true) node.executable = true;
+			const { integrity } = previous;
+			if (isRecord(integrity) && typeof integrity.blockSize === "number") blockSize = integrity.blockSize;
+		}
+	}
+	if (blockSize !== undefined) {
+		// The archive chooses the block size, so a tiny one must be refused before hashing that many blocks.
+		assertIndexSize(Math.ceil(payload.byteLength / blockSize) * ASAR_BLOCK_HASH_SIZE, limits, "ASAR header");
+		node.integrity = encodeAsarIntegrity(payload, blockSize);
+	}
+
+	const data = archive.subarray(index.dataOffset);
+	let edits: ByteEdit[] = [];
+	if (unpacked) {
+		if (!onUnpackedMember) {
+			throw new ArchiveError(
+				`Cannot write archive member '${formatArchivePathForError(memberPath)}': it is stored outside the archive`,
+			);
+		}
+		node.unpacked = true;
+	} else {
+		const kept: AsarPackedFile[] = [];
+		const replaced: AsarPackedFile[] = [];
+		for (const file of index.packed) (file.path === memberPath ? replaced : kept).push(file);
+		kept.sort((left, right) => left.start - right.start);
+
+		edits = planCuts(kept, replaced);
+		const insertedAt = edits[0]?.start ?? data.byteLength;
+		edits[0] = { start: insertedAt, end: edits[0]?.end ?? insertedAt, content: payload };
+		relocate(kept, edits, (file, start) => {
+			file.node.offset = String(start);
+		});
+		node.offset = String(insertedAt);
+	}
 	setAsarNode(files, name, node);
 
 	const updated = frameAsar(index.header, applyEdits(data, edits));
 	assertIndexSize(readUInt32LE(updated, 4), limits, "ASAR header");
+	if (unpacked) onUnpackedMember?.(payload, node.executable === true);
 	return updated;
 }
 
@@ -288,15 +331,21 @@ async function collectBytes(chunks: AsyncIterable<Uint8Array>): Promise<Uint8Arr
 
 /**
  * Return `archive` with the file `memberPath` added or replaced and every other member left as stored:
- * modes, owners, times, links and empty directories survive. A replaced regular file keeps its own
- * mode and ownership. Refuses a path that is a directory, or that lies under a file or a symlink.
+ * modes, owners, times, links and empty directories survive. Refuses a path that is a directory, or that
+ * lies under a file or a symlink.
+ *
+ * A replaced regular file keeps what its format records about it besides content, size and times: in a tar
+ * its mode, owner and extended attributes; in a zip its attributes, owner and comment, but no other extra
+ * field; in an asar its executable flag and whether it is stored outside the archive (see
+ * {@link UpdateArchiveOptions.onUnpackedMember}). A file written to an asar that uses integrity records gets
+ * a fresh one.
  */
 export async function updateArchive(
 	format: WritableArchiveFormat,
 	archive: Uint8Array,
 	memberPath: string,
 	content: ArchiveMemberContent,
-	options: OpenArchiveOptions = {},
+	options: UpdateArchiveOptions = {},
 ): Promise<Uint8Array> {
 	const limits = { ...DEFAULT_ARCHIVE_LIMITS, ...options.limits };
 	const target = memberPath.replace(/\\/g, "/");
@@ -313,7 +362,7 @@ export async function updateArchive(
 				updated = await updateZip(archive, target, payload, limits);
 				break;
 			case "asar":
-				updated = await updateAsar(archive, target, payload, limits);
+				updated = await updateAsar(archive, target, payload, limits, options.onUnpackedMember);
 				break;
 			case "tar":
 				updated = await updateTar(archive, target, payload, limits);

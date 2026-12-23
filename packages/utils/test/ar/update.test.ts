@@ -179,33 +179,45 @@ interface ZipMember {
 	name: string;
 	text: string;
 	mode: number;
+	flags?: number;
+	comment?: Buffer;
+	localExtra?: Buffer;
+	centralExtra?: Buffer;
 }
+
+const NO_BYTES = Buffer.alloc(0);
 
 /** A stored-only ZIP with `prefix` bytes in front that its offsets do not count. */
 function zipFixture(members: readonly ZipMember[], comment: string, prefix = ""): Buffer {
 	const locals: Buffer[] = [];
 	const centrals: Buffer[] = [];
 	let offset = 0;
-	for (const { name, text, mode } of members) {
+	for (const member of members) {
+		const { name, text, mode, flags = 0, comment = NO_BYTES } = member;
+		const { localExtra = NO_BYTES, centralExtra = NO_BYTES } = member;
 		const data = Buffer.from(text);
 		const local = Buffer.alloc(30);
 		local.writeUInt32LE(0x04034b50, 0);
 		local.writeUInt16LE(20, 4);
+		local.writeUInt16LE(flags, 6);
 		local.writeUInt16LE(0x6000, 10);
 		local.writeUInt16LE(0x5021, 12);
 		local.writeUInt32LE(crc32(data), 14);
 		local.writeUInt32LE(data.length, 18);
 		local.writeUInt32LE(data.length, 22);
 		local.writeUInt16LE(name.length, 26);
+		local.writeUInt16LE(localExtra.length, 28);
 		const central = Buffer.alloc(46);
 		central.writeUInt32LE(0x02014b50, 0);
 		central.writeUInt16LE((3 << 8) | 20, 4);
 		local.copy(central, 6, 4, 30);
+		central.writeUInt16LE(centralExtra.length, 30);
+		central.writeUInt16LE(comment.length, 32);
 		central.writeUInt32LE((mode << 16) >>> 0, 38);
 		central.writeUInt32LE(offset, 42);
-		locals.push(local, Buffer.from(name), data);
-		centrals.push(central, Buffer.from(name));
-		offset += local.length + name.length + data.length;
+		locals.push(local, Buffer.from(name), localExtra, data);
+		centrals.push(central, Buffer.from(name), centralExtra, comment);
+		offset += local.length + name.length + localExtra.length + data.length;
 	}
 	const directory = Buffer.concat(centrals);
 	const end = Buffer.alloc(22);
@@ -216,6 +228,37 @@ function zipFixture(members: readonly ZipMember[], comment: string, prefix = "")
 	end.writeUInt32LE(offset, 16);
 	end.writeUInt16LE(comment.length, 20);
 	return Buffer.concat([Buffer.from(prefix), ...locals, directory, end, Buffer.from(comment)]);
+}
+
+function extraField(id: number, data: readonly number[]): Buffer<ArrayBuffer> {
+	const field = Buffer.alloc(4 + data.length);
+	field.writeUInt16LE(id, 0);
+	field.writeUInt16LE(data.length, 2);
+	field.set(data, 4);
+	return field;
+}
+
+function uint32(value: number): number[] {
+	const bytes = Buffer.alloc(4);
+	bytes.writeUInt32LE(value);
+	return [...bytes];
+}
+
+/** The extra fields and the UTF-8 comment stored for `name`. */
+function zipMetadata(bytes: Uint8Array, name: string) {
+	const zip = Buffer.from(bytes);
+	const directoryStart = zip.readUInt32LE(zip.lastIndexOf("PK\x05\x06") + 16);
+	const central = zip.indexOf(name, directoryStart) - 46;
+	expect(zip.readUInt16LE(central + 8) & 0x0800).toBe(0x0800);
+	const centralExtraStart = central + 46 + name.length;
+	const commentStart = centralExtraStart + zip.readUInt16LE(central + 30);
+	const local = zip.readUInt32LE(central + 42);
+	const localExtraStart = local + 30 + name.length;
+	return {
+		centralExtra: zip.subarray(centralExtraStart, commentStart),
+		comment: zip.toString("utf8", commentStart, commentStart + zip.readUInt16LE(central + 32)),
+		localExtra: zip.subarray(localExtraStart, localExtraStart + zip.readUInt16LE(local + 28)),
+	};
 }
 
 const ZIP_MEMBERS: ZipMember[] = [
@@ -262,6 +305,90 @@ describe("updateArchive on zip", () => {
 		expect(await readText("zip", updated, "zip64.txt")).toBe("zip64 payload\n");
 		expect(await readText("zip", updated, "new.txt")).toBe("new");
 	});
+
+	const OLD_TIME = uint32(1_600_000_000);
+	const owner = extraField(0x7875, [1, 4, ...uint32(501), 4, ...uint32(20)]);
+	const unrelated = extraField(0xcafe, [1, 2, 3]);
+	const tail: ZipMember = { name: "tail.txt", text: "tail\n", mode: 0o100600 };
+
+	it("keeps a replaced member's comment and owner, and renews its time", async () => {
+		const original = zipFixture(
+			[
+				{
+					name: "run.sh",
+					text: "old",
+					mode: 0o100755,
+					comment: Buffer.from("kept"),
+					localExtra: Buffer.concat([unrelated, extraField(0x5455, [3, ...OLD_TIME, ...OLD_TIME]), owner]),
+					centralExtra: Buffer.concat([extraField(0x5455, [3, ...OLD_TIME]), unrelated, owner]),
+				},
+				tail,
+			],
+			"",
+		);
+		const before = Math.floor(Date.now() / 1000);
+		const updated = await updateArchive("zip", original, "run.sh", "new content");
+		const { localExtra, centralExtra, comment } = zipMetadata(updated, "run.sh");
+		const seconds = centralExtra.readUInt32LE(5);
+		expect(seconds).toBeGreaterThanOrEqual(before);
+		expect(seconds).toBeLessThanOrEqual(Date.now() / 1000);
+		const expected = Buffer.concat([extraField(0x5455, [1, ...uint32(seconds)]), owner]);
+		expect(centralExtra).toEqual(expected);
+		expect(localExtra).toEqual(expected);
+		expect(comment).toBe("kept");
+		expect(await readText("zip", updated, "run.sh")).toBe("new content");
+		expect(await readText("zip", updated, "tail.txt")).toBe("tail\n");
+	});
+
+	it("renews the times Finder and Windows store, without changing the input", async () => {
+		const id = [0xf5, 0x01, 0x14, 0x00];
+		const original = zipFixture(
+			[
+				{
+					name: "run.sh",
+					text: "old",
+					mode: 0o100755,
+					localExtra: extraField(0x5855, [...OLD_TIME, ...OLD_TIME, ...id]),
+					centralExtra: extraField(0x000a, [0, 0, 0, 0, 1, 0, 24, 0, ...Buffer.alloc(24, 1)]),
+				},
+				tail,
+			],
+			"",
+		);
+		const input = Buffer.from(original);
+		const updated = await updateArchive("zip", original, "run.sh", "new content");
+		const { localExtra, centralExtra } = zipMetadata(updated, "run.sh");
+		const time = uint32(centralExtra.readUInt32LE(5));
+		expect(centralExtra).toEqual(extraField(0x5455, [1, ...time]));
+		expect(localExtra).toEqual(extraField(0x5855, [...time, ...time, ...id]));
+		expect(original.equals(input)).toBe(true);
+	});
+
+	const legacyComment = Buffer.from("caf\xe9", "latin1");
+	const unicodeComment = (checksum: number) => extraField(0x6375, [1, ...uint32(checksum), ...Buffer.from("日本語")]);
+	it.each<[string, Partial<ZipMember>, string]>([
+		["CP-1252", { comment: legacyComment }, "café"],
+		["UTF-8", { comment: Buffer.from("日本語"), flags: 0x0800 }, "日本語"],
+		["unflagged UTF-8", { comment: Buffer.from("日本語") }, "日本語"],
+		["Unicode extra", { comment: legacyComment, centralExtra: unicodeComment(crc32(legacyComment)) }, "日本語"],
+		["stale Unicode extra", { comment: legacyComment, centralExtra: unicodeComment(1) }, "café"],
+		["too long as UTF-8", { comment: Buffer.alloc(40_000, 0xe9) }, ""],
+	])("stores a %s comment as UTF-8", async (_label, metadata, expected) => {
+		const original = zipFixture([{ name: "run.sh", text: "old", mode: 0o100755, ...metadata }, tail], "");
+		const updated = await updateArchive("zip", original, "run.sh", "new");
+		expect(zipMetadata(updated, "run.sh").comment).toBe(expected);
+		expect(await readText("zip", updated, "tail.txt")).toBe("tail\n");
+	});
+
+	it("copies what parses of a malformed local extra field", async () => {
+		const overlong = extraField(0x7855, [1, 2, 3, 4]);
+		overlong.writeUInt16LE(500, 2);
+		const localExtra = Buffer.concat([owner, overlong]);
+		const original = zipFixture([{ name: "run.sh", text: "old", mode: 0o100755, localExtra }, tail], "");
+		const updated = await updateArchive("zip", original, "run.sh", "new");
+		expect(zipMetadata(updated, "run.sh").localExtra).toEqual(owner);
+		expect(await readText("zip", updated, "run.sh")).toBe("new");
+	});
 });
 
 /** Frames an ASAR header the way Electron does. */
@@ -276,6 +403,29 @@ function asarFixture(files: Record<string, unknown>, payload: string): Uint8Arra
 	json.copy(bytes, 16);
 	bytes.write(payload, 16 + padded);
 	return bytes;
+}
+
+interface AsarNode {
+	size?: number;
+	offset?: string;
+	unpacked?: boolean;
+	executable?: boolean;
+	integrity?: { algorithm: string; hash: string; blockSize: number; blocks: string[] };
+	files?: Record<string, AsarNode>;
+}
+
+/** The root nodes and the payload area of an ASAR. */
+function parseAsar(bytes: Uint8Array): { files: Record<string, AsarNode>; payload: string } {
+	const asar = Buffer.from(bytes);
+	const header: { files: Record<string, AsarNode> } = JSON.parse(
+		asar.toString("utf8", 16, 16 + asar.readUInt32LE(12)),
+	);
+	return { files: header.files, payload: asar.toString("utf8", 8 + asar.readUInt32LE(4)) };
+}
+
+function integrityOf(content: string, blocks: readonly string[]) {
+	const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+	return { algorithm: "SHA256", hash: sha256(content), blockSize: 4, blocks: blocks.map(sha256) };
 }
 
 describe("updateArchive on asar", () => {
@@ -299,6 +449,48 @@ describe("updateArchive on asar", () => {
 		expect(indexOfBytes(updated, '"native":{"size":9,"unpacked":true,"executable":true}')).toBeGreaterThan(0);
 		const tool = (await openArchive({ bytes: updated, format: "asar" })).getNode("tool");
 		expect(tool?.mode).toBe(0o100755);
+	});
+
+	const checked = asarFixture({ app: { size: 3, offset: "0", integrity: integrityOf("old", ["old"]) } }, "old");
+
+	it.each<[string, string[]]>([
+		["abcdefghij", ["abcd", "efgh", "ij"]],
+		["abcdefgh", ["abcd", "efgh"]],
+		["", [""]],
+	])("renews the integrity record for content %j", async (content, blocks) => {
+		const updated = await updateArchive("asar", checked, "app", content);
+		expect(parseAsar(updated).files.app?.integrity).toEqual(integrityOf(content, blocks));
+		expect(await readText("asar", updated, "app")).toBe(content);
+	});
+
+	it("gives an added member an integrity record only when the archive uses them", async () => {
+		const withRecords = parseAsar(await updateArchive("asar", checked, "new", "added"));
+		expect(withRecords.files.new?.integrity).toEqual(integrityOf("added", ["adde", "d"]));
+		const without = parseAsar(await updateArchive("asar", original, "new", "added"));
+		expect(without.files.new).toEqual({ size: 5, offset: "8" });
+	});
+
+	it.each([
+		["a replaced unpacked member", "native", true],
+		["a member added under an unpacked directory", "addons/lib/new.node", false],
+	])("hands over the content of %s instead of packing it", async (_label, memberPath, executable) => {
+		const { files } = parseAsar(original);
+		const archive = asarFixture({ ...files, addons: { files: {}, unpacked: true } }, "tooltail");
+		const received: [string, boolean][] = [];
+		const updated = parseAsar(
+			await updateArchive("asar", archive, memberPath, "outside", {
+				onUnpackedMember: (content, isExecutable) => received.push([decoder.decode(content), isExecutable]),
+			}),
+		);
+		expect(received).toEqual([["outside", executable]]);
+		expect(updated.payload).toBe("tooltail");
+		expect(updated.files.tail).toEqual(files.tail!);
+		const node = executable ? updated.files.native : updated.files.addons?.files?.lib?.files?.["new.node"];
+		expect(node).toEqual({ size: 7, unpacked: true, ...(executable && { executable }) });
+
+		const refused = updateArchive("asar", archive, memberPath, "outside");
+		await expect(refused).rejects.toBeInstanceOf(ArchiveError);
+		await expect(refused).rejects.toThrow(/stored outside the archive/);
 	});
 });
 

@@ -66,6 +66,8 @@ Single-shot result.
 7. Archive writes call `enforcePlanModeWrite(..., { op: exists ? "update" : "create" })`, then `#writeArchiveEntry()`.
    - The parent directory is created recursively.
    - Existing archives use `updateArchive()` to replace or add one member while preserving untouched entries. New archives use `writeArchive()`. Writing over a directory member or beneath an existing symlink or file member is refused.
+   - A replaced member keeps its stored metadata (mode, owner, zip comment, asar executable flag); only its content, size and times change. In an `.asar` that uses integrity records, the written file gets a fresh one.
+   - An `.asar` member stored outside the archive stays there: its file under `<archive>.unpacked/` and the archive header are replaced together, and the old file is put back if the archive cannot be published. Refused when `<archive>.unpacked` or anything below it on the member's path is a symlink.
    - Empty writes to missing selector-shaped members are refused. Replacing an existing text member with an incomplete read projection is also refused.
    - The replacement is written to a sibling temporary path and renamed over the destination. Existing archive symlinks are resolved first so the target is updated rather than replacing the symlink.
    - ZIP-format aliases remain ZIP. Tar gzip compression is selected for `.tar.gz`/`.tgz`, zstd for `.tar.zst`/`.tzst`; `.asar` containers are rewritten through the same boundary. Read-only formats (`.7z`, `.rar`, …) are rejected.

@@ -92,6 +92,99 @@ describe("archive member write to an existing archive", () => {
 	});
 });
 
+describe("write to an asar member stored under .unpacked", () => {
+	const OLD_CONTENT = "old tool\n";
+
+	/** An asar whose only member, `bin/tool`, lives outside it. */
+	async function seedUnpackedAsar(): Promise<{ archive: string; bytes: Buffer; toolPath: string }> {
+		const json = Buffer.from(
+			JSON.stringify({ files: { bin: { files: { tool: { size: OLD_CONTENT.length, unpacked: true } } } } }),
+		);
+		const padded = Math.ceil(json.length / 4) * 4;
+		const bytes = Buffer.alloc(16 + padded);
+		bytes.writeUInt32LE(4, 0);
+		bytes.writeUInt32LE(8 + padded, 4);
+		bytes.writeUInt32LE(4 + padded, 8);
+		bytes.writeUInt32LE(json.length, 12);
+		json.copy(bytes, 16);
+		const archive = path.join(root, "app.asar");
+		await fs.writeFile(archive, bytes);
+		return { archive, bytes, toolPath: path.join(`${archive}.unpacked`, "bin", "tool") };
+	}
+
+	/** Everything beside the archive except the lock file some platforms leave. */
+	const rootFiles = async () => (await fs.readdir(root)).filter(name => !name.endsWith(".lock")).sort();
+
+	const writeTool = (archive: string) =>
+		new WriteTool(createSession(root)).execute("write", {
+			path: `${archive}:bin/tool`,
+			content: "new tool content\n",
+		});
+
+	it("updates the file and the archive header, keeping the file's mode", async () => {
+		const { archive, toolPath } = await seedUnpackedAsar();
+		await fs.mkdir(path.dirname(toolPath), { recursive: true });
+		await fs.writeFile(toolPath, OLD_CONTENT);
+		await fs.chmod(toolPath, 0o750);
+
+		await writeTool(archive);
+
+		expect(await Bun.file(toolPath).text()).toBe("new tool content\n");
+		if (process.platform !== "win32") expect((await fs.stat(toolPath)).mode & 0o777).toBe(0o750);
+		const member = await (await openArchive(archive)).readFile("bin/tool");
+		expect(await new Response(member.bytes).text()).toBe("new tool content\n");
+		expect(await fs.readdir(path.dirname(toolPath))).toEqual(["tool"]);
+		expect(await rootFiles()).toEqual(["app.asar", "app.asar.unpacked"]);
+	});
+
+	it.skipIf(process.platform === "win32").each(["", "bin", "bin/tool"])(
+		"refuses to write when .unpacked/%s is a symlink",
+		async linked => {
+			const { archive, bytes } = await seedUnpackedAsar();
+			const outside = path.join(root, "outside");
+			await fs.mkdir(path.join(outside, "bin"), { recursive: true });
+			await fs.writeFile(path.join(outside, "bin", "tool"), OLD_CONTENT);
+			const link = path.join(`${archive}.unpacked`, linked);
+			await fs.mkdir(path.dirname(link), { recursive: true });
+			await fs.symlink(path.join(outside, linked), link);
+
+			await expect(writeTool(archive)).rejects.toThrow(/is a symlink/);
+
+			expect((await fs.readdir(outside, { recursive: true })).sort()).toEqual(["bin", "bin/tool"]);
+			expect(await Bun.file(path.join(outside, "bin", "tool")).text()).toBe(OLD_CONTENT);
+			expect(bytes.equals(await fs.readFile(archive))).toBe(true);
+			expect(await rootFiles()).toEqual(["app.asar", "app.asar.unpacked", "outside"]);
+		},
+	);
+
+	it.each([true, false])("undoes the file when the archive cannot be published (file existed: %p)", async existed => {
+		const { archive, bytes, toolPath } = await seedUnpackedAsar();
+		await fs.mkdir(path.dirname(toolPath), { recursive: true });
+		if (existed) await fs.writeFile(toolPath, OLD_CONTENT);
+		const realArchive = await fs.realpath(archive);
+		const rename = fs.rename;
+		let contentAtFailure: string | undefined;
+		vi.spyOn(fs, "rename").mockImplementation(async (from, to) => {
+			// Programs run the file from here, so the old one stays until the new one takes its place.
+			if (path.basename(String(to)) === "tool")
+				expect(await Bun.file(toolPath).exists()).toBe(existed || !!contentAtFailure);
+			if (to === realArchive) {
+				contentAtFailure = await Bun.file(toolPath).text();
+				throw new Error("archive is locked");
+			}
+			await rename(from, to);
+		});
+
+		await expect(writeTool(archive)).rejects.toThrow("archive is locked");
+
+		expect(contentAtFailure).toBe("new tool content\n");
+		expect(await fs.readdir(path.dirname(toolPath))).toEqual(existed ? ["tool"] : []);
+		if (existed) expect(await Bun.file(toolPath).text()).toBe(OLD_CONTENT);
+		expect(bytes.equals(await fs.readFile(archive))).toBe(true);
+		expect(await rootFiles()).toEqual(["app.asar", "app.asar.unpacked"]);
+	});
+});
+
 describe("concurrent archive member writes", () => {
 	it.each<[string, () => Promise<[string, string]>]>([
 		[
